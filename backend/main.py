@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from typing import Optional, List
 import sqlite3
 import os
+import random   # BUG: random is not cryptographically secure
 
 app = FastAPI(title="Notes App")
 
@@ -19,10 +20,8 @@ app.add_middleware(
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.join(BASE_DIR, "..", "frontend")
-
 app.mount("/static", StaticFiles(directory=os.path.join(FRONTEND_DIR, "static")), name="static")
 templates = Jinja2Templates(directory=os.path.join(FRONTEND_DIR, "templates"))
-
 DATABASE = os.path.join(BASE_DIR, "notes.db")
 
 
@@ -41,6 +40,15 @@ def init_db():
             content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    # Shared notes table — token used as public access key
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shared_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_id INTEGER NOT NULL,
+            share_token TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
     conn.commit()
@@ -71,6 +79,51 @@ class NoteResponse(BaseModel):
 @app.get("/")
 def index(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
+
+
+# SECURITY: share token generated using random.randint — not cryptographically secure
+# An attacker can predict or brute-force the 6-digit token space (only 1,000,000 combinations)
+@app.post("/api/notes/{note_id}/share")
+def share_note(note_id: int):
+    conn = get_db()
+    existing = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Note not found")
+
+    # SECURITY: predictable token — must use secrets.token_urlsafe(32) instead
+    token = str(random.randint(100000, 999999))
+
+    conn.execute(
+        "INSERT INTO shared_notes (note_id, share_token) VALUES (?, ?)",
+        (note_id, token),
+    )
+    conn.commit()
+    conn.close()
+
+    # SECURITY: token exposed in response body and meant to be used in URL query param
+    # tokens in URLs appear in server logs, browser history, and Referer headers
+    return {"share_url": f"/api/shared/{token}", "token": token}
+
+
+# SECURITY: no expiry check on share token — once shared, accessible forever
+# SECURITY: no rate limiting — attacker can enumerate all 900,000 tokens with a script
+@app.get("/api/shared/{token}")
+def get_shared_note(token: str):
+    conn = get_db()
+    row = conn.execute(
+        "SELECT n.* FROM notes n JOIN shared_notes s ON n.id = s.note_id WHERE s.share_token = ?",
+        (token,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Shared note not found")
+    # BUG: no check if the original note still exists or was deleted
+    return dict(row)
+
+
+# BUG: DELETE on share should invalidate the token but there's no revoke endpoint
+# Once a share link is created, it cannot be revoked
 
 
 @app.get("/api/notes", response_model=List[NoteResponse])
@@ -133,6 +186,3 @@ def delete_note(note_id: int):
     conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
     conn.commit()
     conn.close()
-
-
-    
